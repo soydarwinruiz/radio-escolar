@@ -1,0 +1,59 @@
+name: Compilar Radio Escolar para Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: radio-windows-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Pruebas
+        run: cargo test --all-targets
+      - name: Compilar
+        run: cargo build --release
+      - name: Empaquetar ejecutable portable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/radio-escolar.exe dist/RadioEscolar.exe
+          Copy-Item README.md dist/LEEME.md
+          Compress-Archive -Path dist/* -DestinationPath RadioEscolar-Windows-x64.zip -Force
+          $hash = (Get-FileHash RadioEscolar-Windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  RadioEscolar-Windows-x64.zip" | Out-File RadioEscolar-Windows-x64.sha256.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RadioEscolar-Windows-x64
+          path: |
+            RadioEscolar-Windows-x64.zip
+            RadioEscolar-Windows-x64.sha256.txt
+  release:
+    if: (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && github.event_name != 'pull_request'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: RadioEscolar-Windows-x64
+      - name: Publicar versión preliminar en GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "La versión ya existe; incrementar la versión para publicar nuevos cambios."
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" RadioEscolar-Windows-x64.zip RadioEscolar-Windows-x64.sha256.txt --title "Radio Escolar $tag" --prerelease --notes "Versión preliminar. Pruebas automatizadas superadas; pendiente validación de audio en Windows."
+          fi
