@@ -26,7 +26,7 @@ fn main() {
         for y in 0..n {for x in 0..n {
             let dx=x as f64-31.5;let dy=y as f64-31.5;let r=(dx*dx+dy*dy).sqrt();
             let white=r<4.0 || (dx.abs()>5.0 && ((r-15.0).abs()<2.0 || (r-24.0).abs()<2.0) && dy.abs()<dx.abs()*0.9);
-            ico.extend(if r>30.0 {[0,0,0,0]} else if white {[255,255,255,255]} else {[245,150,60,255]});
+            ico.extend(if r>30.0 {[0,0,0,0]} else if white {[255,255,255,255]} else {[184,95,32,255]});
         }}
         ico.extend(vec![0u8;n*8]);let p=out.join("radio.ico");fs::write(&p,ico).unwrap();
         let mut res=winresource::WindowsResource::new();res.set_icon(p.to_str().unwrap());res.set("ProductName","Radio Escolar");res.set("FileDescription","Automatizacion de radio escolar");res.compile().expect("No se pudo incorporar el icono");

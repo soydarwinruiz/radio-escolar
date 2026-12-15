@@ -1,4 +1,4 @@
-# Radio Escolar · 0.2.0
+# Radio Escolar · 0.2.1
 
 Prototipo de escritorio para Windows escrito en Rust. Automatiza timbres escolares, anuncios, cuñas y música local sin Internet.
 
@@ -26,3 +26,11 @@ Esta versión es preliminar; comprueba en el PC real el sonido, horarios, interr
 - Historial con búsqueda y filtro de incidencias; exportación de todos los registros.
 - Ctrl+S guarda programación; F8 detiene audio y automatización mientras la ventana tiene el foco.
 - Antes de activar, guarda o descarta el borrador y verifica el dispositivo de audio. La escucha manual reemplaza temporalmente la franja musical, sin impedir los timbres.
+
+## Correcciones de 0.2.1
+- Se fija explícitamente la preferencia de tema de egui y se registran estilos completos claro y oscuro, independientemente del tema del sistema.
+- Contraste, tipografía, márgenes, botones, colores e iconografía vectorial coherentes.
+- Identidad propia en el icono de la ventana y del ejecutable.
+- Configuración de escala 85 %, 100 %, 110 % y 125 %, guardada localmente.
+- Activación automática deshabilitada si la programación está vacía o hay cambios pendientes.
+- Pruebas de selección explícita de tema y preservación de ambos estilos.
