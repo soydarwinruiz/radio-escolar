@@ -1,19 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod engine;
 mod model;
-use chrono::{Datelike,Duration as ChronoDuration,Local};
+#[path="ui.rs"] mod design;
+use chrono::Local;
 use eframe::egui::{self,Color32,RichText};
 use engine::{Command,Snapshot};
-use model::{Block,Config,Event,Kind,DAYS,FORMATS};
+use model::{Block,Config,Event,Kind,FORMATS};
 use std::{fs::{self,File,OpenOptions},path::PathBuf,sync::{mpsc::Sender,Arc,Mutex},time::Duration};
 
-const BLUE:Color32=Color32::from_rgb(87,161,245);
-const GREEN:Color32=Color32::from_rgb(92,207,148);
-const RED:Color32=Color32::from_rgb(242,111,111);
-#[derive(Clone,Copy,PartialEq)] enum Page { Studio,Events,Music,History,Settings }
+#[derive(Clone,Copy,PartialEq,Eq,Hash)] enum Page { Studio,Events,Music,History,Settings }
 struct Radio {
     draft:Config,active:Config,path:PathBuf,dir:PathBuf,_lock:File,
     tx:Sender<Command>,shared:Arc<Mutex<Snapshot>>,page:Page,event:usize,block:usize,message:String,
+    light:bool,event_query:String,event_day:usize,event_kind:Option<Kind>,music_query:String,music_day:usize,history_query:String,history_errors:bool,
 }
 fn main()->eframe::Result<()> {
     let dir=directories::ProjectDirs::from("","","RadioEscolar").map(|d|d.config_dir().to_path_buf()).unwrap_or_else(||PathBuf::from("radio-escolar-datos"));
@@ -22,107 +21,351 @@ fn main()->eframe::Result<()> {
     if fs2::FileExt::try_lock_exclusive(&lock).is_err(){alert("Ya hay una cabina de Radio Escolar abierta. Cierra la otra instancia para evitar emisiones duplicadas.");return Ok(());}
     let path=dir.join("programacion.json");
     let (config,message)=match model::read_config(&path){Ok(c)=>(c,String::new()),Err(e)=>{let backup=dir.join(format!("programacion-danada-{}.json",Local::now().format("%Y%m%d-%H%M%S")));let saved=fs::copy(&path,&backup).is_ok();(Config::default(),format!("{e}. {}",if saved{"Se conservó una copia del archivo original."}else{"No se pudo respaldar el archivo original; revísalo antes de guardar."}))}};
-    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1160.0,760.0]).with_min_inner_size([840.0,570.0]),..Default::default()};
+    let light=fs::read_to_string(dir.join("tema.txt")).ok().as_deref()==Some("claro");
+    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1280.0,820.0]).with_min_inner_size([960.0,600.0]),..Default::default()};
     eframe::run_native("Radio Escolar",options,Box::new(move|cc|{
-        let mut style=(*cc.egui_ctx.style()).clone();style.visuals=egui::Visuals::dark();style.visuals.selection.bg_fill=Color32::from_rgb(39,85,135);style.spacing.item_spacing=egui::vec2(10.0,9.0);cc.egui_ctx.set_style(style);
+        design::apply_theme(&cc.egui_ctx,light);
         let mut safe=config.clone();if config.validate().is_err(){safe.auto_start=false;}
         let (tx,shared)=engine::spawn(safe,dir.clone());
-        Ok(Box::new(Radio{draft:config.clone(),active:config,path,dir,_lock:lock,tx,shared,page:Page::Studio,event:0,block:0,message}))
+        Ok(Box::new(Radio{draft:config.clone(),active:config,path,dir,_lock:lock,tx,shared,page:Page::Studio,event:0,block:0,message,light,event_query:String::new(),event_day:7,event_kind:None,music_query:String::new(),music_day:7,history_query:String::new(),history_errors:false}))
     }))
 }
 fn alert(s:&str){rfd::MessageDialog::new().set_title("Radio Escolar").set_description(s).set_level(rfd::MessageLevel::Error).show();}
 impl Radio {
-    fn send(&mut self,c:Command){if self.tx.send(c).is_err(){self.message="El motor de audio se detuvo. Cierra y vuelve a abrir el programa.".into();}}
+    fn send(&mut self,c:Command)->bool {
+        if self.tx.send(c).is_err(){self.message="El motor de audio se detuvo. Cierra y vuelve a abrir el programa.".into();false}else{true}
+    }
     fn save(&mut self)->bool {
-        if let Err(e)=self.draft.validate(){self.message=e;return false;}
-        match model::write_config(&self.path,&self.draft){Ok(())=>{self.active=self.draft.clone();self.send(Command::Apply(self.active.clone()));self.message="Programación guardada y aplicada.".into();true},Err(e)=>{self.message=format!("No se guardó la programación: {e}");false}}
+        if let Err(e)=self.draft.validate(){self.message=format!("Revisa la programación: {e}");return false;}
+        match model::write_config(&self.path,&self.draft){
+            Ok(())=>{self.active=self.draft.clone();if self.send(Command::Apply(self.active.clone())){self.message="Programación guardada. Orden de aplicación enviada.".into();true}else{false}},
+            Err(e)=>{self.message=format!("No se guardó la programación: {e}");false}
+        }
     }
+    fn discard(&mut self){
+        self.draft=self.active.clone();self.event=0;self.block=0;
+        if self.send(Command::Volumes(self.active.music_volume,self.active.cue_volume)){self.message="Se descartaron los cambios sin guardar.".into();}
+    }
+    fn set_theme(&mut self,ctx:&egui::Context){
+        self.light=!self.light;design::apply_theme(ctx,self.light);
+        if let Err(e)=fs::write(self.dir.join("tema.txt"),if self.light{"claro"}else{"oscuro"}){self.message=format!("Tema aplicado, no se pudo guardar la preferencia: {e}");}
+    }
+    fn stop(&mut self){if self.send(Command::Stop){self.message="Orden de parada enviada: se detienen música, avisos y automatización.".into();}}
     fn header(&mut self,ctx:&egui::Context,s:&Snapshot){
-        egui::TopBottomPanel::top("header").show(ctx,|ui|{ui.add_space(7.0);ui.horizontal(|ui|{
-            ui.label(RichText::new("RADIO").size(25.0).strong().color(BLUE));ui.label(RichText::new("ESCOLAR").size(25.0).strong());
-            ui.separator();ui.label(if s.armed{RichText::new("● AUTOMÁTICO").color(GREEN).strong()}else{RichText::new("● EN ESPERA").color(Color32::GRAY)});
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.add(egui::Button::new(RichText::new("DETENER TODO").strong().color(Color32::WHITE)).fill(Color32::from_rgb(145,42,48))).clicked(){self.send(Command::Stop);self.message="Emisión y automatización detenidas.".into();}ui.label(RichText::new(Local::now().format("%H:%M:%S").to_string()).monospace().size(22.0));});
-        });ui.add_space(7.0);});
+        egui::TopBottomPanel::top("header").frame(design::panel_frame(ctx)).show(ctx,|ui|{
+            ui.horizontal(|ui|{
+                ui.vertical(|ui|{ui.label(RichText::new("RADIO ESCOLAR").size(21.0).strong().color(design::accent(ui)));ui.label(RichText::new("Automatización de la jornada").small().weak());});
+                ui.separator();
+                ui.vertical(|ui|{ui.label(RichText::new(if s.armed{"AUTOMÁTICO ACTIVO"}else{"MODO MANUAL / EN ESPERA"}).strong().color(if s.armed{design::good(ui)}else{ui.visuals().text_color()}));ui.label(RichText::new(if s.audio_ready{"Salida de audio disponible"}else{"Sin salida de audio"}).small().color(if s.audio_ready{design::good(ui)}else{design::danger(ui)}));});
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if ui.add(design::destructive("Detener todo")).on_hover_text("F8 · Detiene audio y automatización").clicked(){self.stop();}
+                    ui.vertical(|ui|{ui.label(RichText::new(Local::now().format("%H:%M:%S").to_string()).monospace().size(23.0).strong());ui.label(RichText::new(Local::now().format("%d/%m/%Y").to_string()).small().weak());});
+                });
+            });
+        });
     }
-    fn sidebar(&mut self,ctx:&egui::Context,s:&Snapshot){egui::SidePanel::left("nav").exact_width(185.0).resizable(false).show(ctx,|ui|{
-        ui.add_space(15.0);ui.label(RichText::new("OPERACIÓN").small().color(Color32::GRAY));
-        for (p,label) in [(Page::Studio,"Cabina en vivo"),(Page::Events,"Horarios y cuñas"),(Page::Music,"Música aleatoria"),(Page::History,"Historial"),(Page::Settings,"Configuración")] {if ui.selectable_label(self.page==p,RichText::new(label).size(16.0)).clicked(){self.page=p;}ui.add_space(4.0);}
-        ui.separator();ui.label(if s.audio_ready{RichText::new("● Audio disponible").color(GREEN)}else{RichText::new("● Audio no disponible").color(RED)});
-        ui.label("Radio local · v0.1.0");ui.label(RichText::new("Los horarios usan el reloj de Windows.").small().weak());
-        if self.draft!=self.active{ui.add_space(12.0);ui.label(RichText::new("Cambios sin aplicar").color(Color32::YELLOW));if ui.button("Guardar cambios").clicked(){self.save();}}
-    });}
+    fn sidebar(&mut self,ctx:&egui::Context,s:&Snapshot){
+        egui::SidePanel::left("nav").frame(design::panel_frame(ctx)).exact_width(196.0).resizable(false).show(ctx,|ui|{
+            ui.add_space(4.0);design::section(ui,"ESPACIO DE TRABAJO");
+            for (p,label) in [(Page::Studio,"Cabina en vivo"),(Page::Events,"Horarios y cuñas"),(Page::Music,"Música aleatoria"),(Page::History,"Historial"),(Page::Settings,"Configuración")] {
+                let selected=self.page==p;
+                let label=RichText::new(label).size(15.0).color(if selected{Color32::WHITE}else{ui.visuals().text_color()});
+                let b=egui::Button::new(label).fill(if selected{design::PRIMARY}else{ui.visuals().widgets.inactive.bg_fill});
+                if ui.add_sized([ui.available_width(),40.0],b).clicked(){self.page=p;}
+            }
+            ui.add_space(8.0);ui.separator();design::section(ui,"ESTADO DE LA CABINA");
+            ui.label(if s.armed{"Horario automático activo"}else{"Automatización desactivada"});
+            ui.label(RichText::new(if !s.audio_ready{"Revisar salida de audio"}else if !s.cue.is_empty(){"Emitiendo aviso"}else if !s.music.is_empty()&&!s.paused{"Reproduciendo música"}else{"Sin emisión musical"}).small().color(if s.audio_ready{design::good(ui)}else{design::danger(ui)}));
+            ui.separator();
+            ui.label(RichText::new(format!("Versión {}",env!("CARGO_PKG_VERSION"))).small().weak());
+            if ui.button(if self.light{"Cambiar a tema oscuro"}else{"Cambiar a tema claro"}).clicked(){self.set_theme(ctx);}
+            ui.label(RichText::new("Ctrl+S  Guardar\nF8  Detener todo").small().weak());
+        });
+    }
+    fn volume_controls(&mut self,ui:&mut egui::Ui){
+        let mut changed=false;
+        ui.horizontal_wrapped(|ui|{
+            ui.label("Música");
+            changed|=ui.add(egui::Slider::new(&mut self.draft.music_volume,0.0..=1.0).show_value(false)).changed();
+            ui.label(format!("{:.0} %",self.draft.music_volume*100.0));
+        });
+        ui.horizontal_wrapped(|ui|{
+            ui.label("Timbres y avisos");
+            changed|=ui.add(egui::Slider::new(&mut self.draft.cue_volume,0.0..=1.0).show_value(false)).changed();
+            ui.label(format!("{:.0} %",self.draft.cue_volume*100.0));
+        });
+        if changed{self.send(Command::Volumes(self.draft.music_volume,self.draft.cue_volume));}
+        ui.horizontal_wrapped(|ui|{
+            if ui.button("Guardar niveles").clicked(){
+                let mut levels=self.active.clone();levels.music_volume=self.draft.music_volume;levels.cue_volume=self.draft.cue_volume;
+                match model::write_config(&self.path,&levels){
+                    Ok(())=>{self.active=levels;if self.send(Command::Volumes(self.active.music_volume,self.active.cue_volume)){self.message="Niveles de audio guardados sin aplicar otros cambios de horarios.".into();}},
+                    Err(e)=>self.message=format!("No se guardaron los niveles: {e}"),
+                }
+            }
+            ui.label(RichText::new("Ajuste en directo. No modifica los horarios guardados.").small().weak());
+        });
+    }
+    fn activate(&mut self,s:&Snapshot){
+        if s.armed {self.send(Command::Arm(false));return;}
+        if !s.audio_ready{self.message="No hay una salida de audio disponible. Reconecta el dispositivo antes de activar.".into();return;}
+        if self.draft!=self.active{self.message="Tienes cambios sin guardar. Guarda o descarta la programación antes de activar.".into();return;}
+        if self.active.events.iter().all(|e|!e.enabled)&&self.active.blocks.iter().all(|b|!b.enabled){self.message="Crea y guarda al menos un evento o una franja musical antes de activar.".into();return;}
+        if let Err(e)=self.active.validate(){self.message=e;}else{self.send(Command::Arm(true));}
+    }
     fn studio(&mut self,ui:&mut egui::Ui,s:&Snapshot){
-        ui.heading("Cabina de emisión");ui.label("Controla la programación automática y el sonido en directo.");
-        ui.horizontal_wrapped(|ui|{if ui.add(egui::Button::new(if s.armed{"Desactivar automático"}else{"Activar automático"}).fill(if s.armed{Color32::from_rgb(62,67,78)}else{Color32::from_rgb(31,99,72)})).clicked(){if s.armed{self.send(Command::Arm(false));}else if self.draft==self.active || self.save(){if let Err(e)=self.active.validate(){self.message=e;}else{self.send(Command::Arm(true));}}}
-            if ui.button("Probar timbre").clicked(){self.send(Command::Test(Event::new(Kind::Class,"00:00")));}
-            if ui.button("Emitir audio ahora").clicked(){if let Some(path)=choose_audio(){let mut e=Event::new(Kind::Announcement,"00:00");e.name=model::file_name(&path);e.file=path;self.send(Command::Test(e));}}
-        });
-        if !s.audio_ready{ui.colored_label(RED,format!("Salida de audio: {}",if s.audio_error.is_empty(){"iniciando..."}else{&s.audio_error}));if ui.button("Reconectar audio").clicked(){self.send(Command::RetryAudio);}}
-        ui.add_space(10.0);
+        design::heading(ui,"Cabina de emisión","Supervisa la jornada, el siguiente evento y la reproducción desde una sola pantalla.");
+        let now=Local::now().naive_local();
+        let next=design::upcoming(&self.active,now);
+        let active_events=self.active.events.iter().filter(|e|e.enabled).count();
+        let active_blocks=self.active.blocks.iter().filter(|b|b.enabled).count();
         ui.columns(2,|cols|{
-            egui::Frame::group(cols[0].style()).show(&mut cols[0],|ui|{ui.label(RichText::new("MÚSICA").small().color(BLUE));ui.label(RichText::new(if s.music.is_empty(){"Sin reproducción"}else{&s.music}).size(19.0).strong());ui.label(if s.block.is_empty(){"Sin franja musical"}else{&s.block});ui.horizontal(|ui|{if ui.button(if s.paused{"Continuar"}else{"Pausar"}).clicked(){self.send(Command::Pause(!s.paused));}if ui.button("Siguiente").clicked(){self.send(Command::Next);}if ui.button("Fin de prueba").clicked(){self.send(Command::EndListen);}});});
-            egui::Frame::group(cols[1].style()).show(&mut cols[1],|ui|{ui.label(RichText::new("TIMBRES Y AVISOS").small().color(BLUE));ui.label(RichText::new(if s.cue.is_empty(){"Sin evento en emisión"}else{&s.cue}).size(19.0).strong());ui.label(format!("{} en cola",s.queued));ui.label("Prioridad sobre la música");});
+            design::card(&mut cols[0],|ui|{
+                ui.set_min_height(112.0);
+                if let Some((when,e))=next.first(){
+                    let label=if s.armed{"PRÓXIMO EVENTO"}else{"PRÓXIMO EVENTO PROGRAMADO"};
+                    design::section(ui,label);
+                    ui.label(RichText::new(design::countdown((*when-now).num_seconds())).monospace().size(33.0).strong());
+                    ui.label(RichText::new(format!("{} · {}",when.format("%d/%m %H:%M"),e.title())).strong());
+                    ui.label(RichText::new(if s.armed{"Tiempo restante según el reloj de Windows"}else{"No se emitirá mientras el automático esté apagado"}).small().weak());
+                }else{design::metric(ui,"PRÓXIMO EVENTO","Sin programación","Crea tu horario escolar para empezar.");}
+            });
+            design::card(&mut cols[1],|ui|{
+                ui.set_min_height(112.0);
+                design::metric(ui,"PROGRAMACIÓN ACTIVA",&format!("{active_events} eventos · {active_blocks} franjas"),"Configuración guardada en este equipo");
+                if ui.add_enabled(s.armed||s.audio_ready,if s.armed{egui::Button::new("Desactivar automático")}else{design::primary("Activar automático")}).clicked(){self.activate(s);}
+            });
         });
-        ui.add_space(14.0);ui.heading("Próximos eventos");
-        let now=Local::now().naive_local();let mut next=vec![];
-        for day in 0..7 {let date=now.date()+ChronoDuration::days(day);for e in self.active.events.iter().filter(|e|e.enabled&&e.days[date.weekday().num_days_from_monday() as usize]){if let Some(t)=model::parse_time(&e.time){let when=date.and_time(t);if when>now{next.push((when,e));}}}}
-        next.sort_by_key(|(t,_)|*t);
-        if next.is_empty(){ui.label("Todavía no hay eventos programados. Abre Horarios y cuñas para crearlos.");}else{egui::Grid::new("next_events").striped(true).spacing([22.0,10.0]).show(ui,|ui|{ui.strong("Fecha y hora");ui.strong("Tipo");ui.strong("Evento");ui.end_row();for (t,e) in next.into_iter().take(10){ui.monospace(t.format("%d/%m  %H:%M").to_string());ui.label(e.kind.label());ui.label(e.title());ui.end_row();}});}
-        if !s.armed{ui.label(RichText::new("La lista muestra lo programado; no se emitirá hasta activar el modo automático.").weak());}
+        if !s.audio_ready{
+            design::card(ui,|ui|{ui.colored_label(design::danger(ui),if s.audio_error.is_empty(){"Inicializando salida de audio...".into()}else{format!("Salida de audio no disponible: {}",s.audio_error)});if ui.button("Reconectar dispositivo de audio").clicked(){self.send(Command::RetryAudio);}});
+        }
+        if active_events==0&&active_blocks==0{
+            design::card(ui,|ui|{
+                ui.strong("Configura la radio por primera vez");
+                ui.horizontal_wrapped(|ui|{if ui.add(design::primary("1. Crear horarios")).clicked(){self.page=Page::Events;}if ui.button("2. Elegir música").clicked(){self.page=Page::Music;}if ui.add_enabled(s.audio_ready,egui::Button::new("3. Probar timbre")).on_hover_text("Emite sonido por la salida de Windows").clicked(){self.send(Command::Test(Event::new(Kind::Class,"00:00")));}});
+                ui.label(RichText::new("Guarda los cambios y activa el modo automático al terminar.").small().weak());
+            });
+        }
+        ui.columns(2,|cols|{
+            design::card(&mut cols[0],|ui|{
+                design::section(ui,"REPRODUCTOR MUSICAL");
+                let state=if s.paused{"En pausa"}else if !s.cue.is_empty(){"Interrumpida por aviso"}else if !s.music.is_empty(){"Reproduciendo"}else if s.scanning{"Buscando canciones"}else if !s.block.is_empty(){"Esperando música"}else{"Fuera de franja"};
+                ui.label(RichText::new(state).small().color(design::accent(ui)));
+                ui.label(RichText::new(if s.music.is_empty(){"Ninguna canción"}else{&s.music}).size(21.0).strong());
+                ui.label(RichText::new(if s.block.is_empty(){"Sin franja musical"}else{&s.block}).weak());
+                if !s.music.is_empty(){
+                    if let Some(total)=s.music_duration.filter(|d|*d>0){
+                        let pos=s.music_pos.min(total);
+                        ui.add(egui::ProgressBar::new(pos as f32/total as f32).text(format!("{} / {}",design::duration(pos),design::duration(total))));
+                    }else{ui.label(format!("Transcurrido: {}",design::duration(s.music_pos)));}
+                }
+                ui.horizontal_wrapped(|ui|{
+                    let can_pause=s.audio_ready&&(!s.block.is_empty()||!s.music.is_empty());
+                    if ui.add_enabled(can_pause,design::primary(if s.paused{"Continuar"}else{"Pausar"})).clicked(){self.send(Command::Pause(!s.paused));}
+                    if ui.add_enabled(s.audio_ready&&!s.music.is_empty(),egui::Button::new("Siguiente canción")).clicked(){self.send(Command::Next);}
+                    if s.manual&&ui.button("Terminar escucha manual").clicked(){self.send(Command::EndListen);}
+                });
+                if !s.next_song.is_empty(){ui.label(RichText::new(format!("Siguiente: {}",s.next_song)).small().weak());}
+                ui.label(RichText::new(format!("{} canciones restantes en el ciclo aleatorio",s.remaining)).small().weak());
+                if ui.button("Gestionar carpetas y franjas").clicked(){self.page=Page::Music;}
+            });
+            design::card(&mut cols[1],|ui|{
+                design::section(ui,"TIMBRES Y AVISOS");
+                ui.label(RichText::new(if s.cue.is_empty(){"Sin aviso en emisión"}else{&s.cue}).size(21.0).strong());
+                ui.label(format!("{} avisos en cola",s.queued));
+                ui.label(RichText::new("Los timbres tienen prioridad sobre la música.").small().weak());
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(s.audio_ready,egui::Button::new("Probar timbre")).on_hover_text("Emite el timbre por la salida de audio real").clicked(){self.send(Command::Test(Event::new(Kind::Class,"00:00")));}
+                    if ui.add_enabled(s.audio_ready,egui::Button::new("Emitir archivo ahora")).clicked(){if let Some(path)=choose_audio(){let mut e=Event::new(Kind::Announcement,"00:00");e.name=model::file_name(&path);e.file=path;self.send(Command::Test(e));}}
+                });
+                ui.separator();design::section(ui,"MEZCLADOR");
+                self.volume_controls(ui);
+            });
+        });
+        design::card(ui,|ui|{
+            design::section(ui,"SIGUIENTES EVENTOS");
+            if next.is_empty(){ui.label("No hay eventos próximos. Crea uno en Horarios y cuñas.");}
+            else{egui::Grid::new("next_events").striped(true).spacing([16.0,8.0]).num_columns(3).show(ui,|ui|{
+                ui.strong("Fecha y hora");ui.strong("Tipo");ui.strong("Evento");ui.end_row();
+                for (when,e) in next.iter().take(7){ui.monospace(when.format("%d/%m · %H:%M").to_string());ui.label(e.kind.label());ui.label(e.title());ui.end_row();}
+            });}
+            if ui.button("Ver toda la programación").clicked(){self.page=Page::Events;}
+        });
     }
-    fn events(&mut self,ui:&mut egui::Ui){
-        ui.heading("Horarios, timbres y cuñas");ui.label("Programa sonidos a una hora exacta y selecciona los días de repetición.");
-        ui.horizontal_wrapped(|ui|{if ui.button("+ Nuevo evento").clicked(){self.draft.events.push(Event::new(Kind::Class,"07:00"));self.event=self.draft.events.len()-1;}
-            if self.draft.events.is_empty()&&ui.button("Cargar horario de ejemplo").clicked(){for (kind,t) in [(Kind::Entry,"06:30"),(Kind::Class,"07:30"),(Kind::Class,"08:30"),(Kind::BreakStart,"09:30"),(Kind::BreakEnd,"10:00"),(Kind::Class,"11:00"),(Kind::Exit,"12:00")]{self.draft.events.push(Event::new(kind,t));}self.event=0;self.message="Ejemplo editable de lunes a viernes; verifica las horas antes de activar.".into();}
-            if ui.button("Ordenar por hora").clicked(){self.draft.events.sort_by(|a,b|a.time.cmp(&b.time));self.event=0;}if ui.button("Guardar y aplicar").clicked(){self.save();}});
-        if self.draft.events.is_empty(){ui.label("Crea el primer evento o carga un ejemplo editable.");return;}
+    fn events(&mut self,ui:&mut egui::Ui,s:&Snapshot){
+        design::heading(ui,"Horarios y cuñas","Organiza timbres, cambios de hora, anuncios y canciones puntuales.");
+        ui.horizontal_wrapped(|ui|{
+            if ui.add(design::primary("+ Nuevo evento")).clicked(){let mut e=Event::new(Kind::Class,"07:00");if self.event_day<7{e.days=[false;7];e.days[self.event_day]=true;}self.draft.events.push(e);self.event=self.draft.events.len()-1;self.event_kind=None;self.event_query.clear();}
+            if self.draft.events.is_empty()&&ui.button("Cargar horario de ejemplo").clicked(){for (kind,t) in [(Kind::Entry,"06:30"),(Kind::Class,"07:30"),(Kind::Class,"08:30"),(Kind::BreakStart,"09:30"),(Kind::BreakEnd,"10:00"),(Kind::Class,"11:00"),(Kind::Exit,"12:00")]{self.draft.events.push(Event::new(kind,t));}self.event=0;self.event_day=7;self.event_kind=None;self.event_query.clear();self.message="Ejemplo editable de lunes a viernes; verifica las horas antes de activar.".into();}
+            if ui.button("Ordenar por hora").clicked(){let id=self.draft.events.get(self.event).map(|e|e.id.clone());self.draft.events.sort_by(|a,b|a.time.cmp(&b.time));self.event=id.and_then(|id|self.draft.events.iter().position(|e|e.id==id)).unwrap_or(0);}
+            if ui.button("Guardar y aplicar").clicked(){self.save();}
+        });
+        design::card(ui,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                ui.add(egui::TextEdit::singleline(&mut self.event_query).hint_text("Buscar nombre, hora o tipo...").desired_width(210.0));
+                egui::ComboBox::from_id_salt("filterkind").selected_text(self.event_kind.map(|k|k.label()).unwrap_or("Todos los tipos")).show_ui(ui,|ui|{
+                    ui.selectable_value(&mut self.event_kind,None,"Todos los tipos");for k in Kind::ALL{ui.selectable_value(&mut self.event_kind,Some(k),k.label());}
+                });
+                if ui.button("Limpiar filtros").clicked(){self.event_query.clear();self.event_day=7;self.event_kind=None;}
+            });
+            design::day_filter(ui,&mut self.event_day);
+        });
+        if self.draft.events.is_empty(){design::card(ui,|ui|{ui.heading("Tu horario empieza aquí");ui.label("Crea un evento o carga el horario de ejemplo. Los archivos de audio se pueden seleccionar más adelante.");});return;}
         self.event=self.event.min(self.draft.events.len()-1);
         ui.columns(2,|cols|{
-            egui::ScrollArea::vertical().id_salt("eventlist").max_height(440.0).show(&mut cols[0],|ui|{for (i,e) in self.draft.events.iter().enumerate(){let name=format!("{}  {}  {}",if e.enabled{"●"}else{"○"},e.time,e.title());if ui.selectable_label(self.event==i,name).clicked(){self.event=i;}}});
-            let ui=&mut cols[1];let mut test=None;let mut delete=false;let mut duplicate=false;
-            {let e=&mut self.draft.events[self.event];ui.strong("Editar evento");ui.checkbox(&mut e.enabled,"Evento habilitado");ui.label("Nombre");ui.text_edit_singleline(&mut e.name);ui.label("Tipo de evento");egui::ComboBox::from_id_salt("kind").selected_text(e.kind.label()).show_ui(ui,|ui|{for k in Kind::ALL{ui.selectable_value(&mut e.kind,k,k.label());}});ui.label("Hora (24 h · HH:MM)");ui.add(egui::TextEdit::singleline(&mut e.time).desired_width(90.0));ui.label("Repetir los días");days(ui,&mut e.days);ui.label("Audio");ui.label(if e.file.as_os_str().is_empty(){if e.kind.priority()==3{"Timbre integrado".to_owned()}else{"Ningún archivo".into()}}else{model::file_name(&e.file)});ui.horizontal_wrapped(|ui|{if ui.button("Elegir archivo").clicked(){if let Some(p)=choose_audio(){e.file=p;}}if e.kind.priority()==3&&ui.button("Usar timbre integrado").clicked(){e.file=PathBuf::new();}});if !e.file.as_os_str().is_empty(){ui.label(RichText::new(e.file.display().to_string()).small().weak());}
-            ui.horizontal_wrapped(|ui|{if ui.button("Probar audio").clicked(){test=Some(e.clone());}if ui.button("Duplicar").clicked(){duplicate=true;}if ui.button("Eliminar").clicked(){delete=true;}});}
-            if let Some(e)=test{if let Err(err)=e.validate(){self.message=err;}else{self.send(Command::Test(e));}}
-            if duplicate{let mut e=self.draft.events[self.event].clone();e.id=uuid::Uuid::new_v4().to_string();e.name.push_str(" (copia)");self.draft.events.push(e);self.event=self.draft.events.len()-1;}
-            if delete{self.draft.events.remove(self.event);self.event=0;}
+            design::card(&mut cols[0],|ui|{
+                let rows:Vec<usize>=self.draft.events.iter().enumerate().filter(|(_,e)|{
+                    (self.event_day==7||e.days[self.event_day])&&self.event_kind.map(|k|e.kind==k).unwrap_or(true)&&design::matches(&self.event_query,&format!("{} {} {}",e.title(),e.kind.label(),e.time))
+                }).map(|(i,_)|i).collect();
+                design::section(ui,&format!("EVENTOS · {} DE {}",rows.len(),self.draft.events.len()));
+                egui::ScrollArea::vertical().id_salt("eventlist_v2").max_height(470.0).show(ui,|ui|{
+                    if rows.is_empty(){ui.label("No hay resultados para estos filtros.");}
+                    for i in rows {let e=&self.draft.events[i];let label=format!("{}  {} — {}\n{} · {}",if e.enabled{"Activo"}else{"Inactivo"},e.time,e.title(),e.kind.label(),design::day_summary(&e.days));if ui.add_sized([ui.available_width(),54.0],egui::Button::new(label).selected(self.event==i)).clicked(){self.event=i;}}
+                });
+            });
+            design::card(&mut cols[1],|ui|{
+                let mut test=None;let mut delete=false;let mut duplicate=false;
+                {let e=&mut self.draft.events[self.event];
+                    design::section(ui,"DETALLE DEL EVENTO");
+                    ui.checkbox(&mut e.enabled,"Habilitar este evento");
+                    ui.label("Nombre del evento");ui.add(egui::TextEdit::singleline(&mut e.name).desired_width(ui.available_width()).hint_text("Ej. Cambio de tercera hora"));
+                    ui.label("Tipo de emisión");
+                    egui::ComboBox::from_id_salt("kind").selected_text(e.kind.label()).show_ui(ui,|ui|{for k in Kind::ALL{ui.selectable_value(&mut e.kind,k,k.label());}});
+                    ui.horizontal(|ui|{ui.label("Hora (HH:MM)");ui.add(egui::TextEdit::singleline(&mut e.time).desired_width(75.0));});
+                    if model::parse_time(&e.time).is_none(){ui.colored_label(design::danger(ui),"Escribe una hora válida, por ejemplo 09:30.");}
+                    ui.label("Días de repetición");design::day_buttons(ui,&mut e.days);
+                    ui.separator();ui.label("Archivo de audio");
+                    let audio=if e.file.as_os_str().is_empty(){if e.kind.priority()==3{"Timbre integrado".to_owned()}else{"Selecciona un audio".into()}}else{model::file_name(&e.file)};
+                    ui.strong(audio);
+                    ui.horizontal_wrapped(|ui|{if ui.button("Elegir archivo").clicked(){if let Some(p)=choose_audio(){e.file=p;}}if e.kind.priority()==3&&ui.button("Timbre integrado").clicked(){e.file=PathBuf::new();}});
+                    if !e.file.as_os_str().is_empty(){ui.label(RichText::new(e.file.display().to_string()).small().weak());}
+                    if e.enabled{if let Err(err)=e.validate(){ui.colored_label(design::danger(ui),err);}}
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui|{if ui.add_enabled(s.audio_ready,egui::Button::new("Emitir prueba")).on_hover_text("Reproduce por la salida de audio real").clicked(){test=Some(e.clone());}if ui.button("Duplicar").clicked(){duplicate=true;}if ui.button("Eliminar").clicked(){delete=true;}});
+                }
+                if let Some(e)=test{if let Err(err)=e.validate(){self.message=err;}else{self.send(Command::Test(e));}}
+                if duplicate{let mut e=self.draft.events[self.event].clone();e.id=uuid::Uuid::new_v4().to_string();e.name.push_str(" (copia)");self.draft.events.push(e);self.event=self.draft.events.len()-1;self.event_query.clear();self.event_kind=None;self.event_day=7;}
+                if delete&&confirm_delete("¿Eliminar este evento del borrador?"){self.draft.events.remove(self.event);self.event=self.event.min(self.draft.events.len().saturating_sub(1));}
+            });
         });
     }
-    fn music(&mut self,ui:&mut egui::Ui){
-        ui.heading("Programación musical");ui.label("Selecciona una carpeta de canciones para cada franja. Se incluyen subcarpetas y se barajan los archivos antes de reproducirlos.");
-        ui.horizontal_wrapped(|ui|{if ui.button("+ Nueva franja musical").clicked(){self.draft.blocks.push(Block::new());self.block=self.draft.blocks.len()-1;}if ui.button("Guardar y aplicar").clicked(){self.save();}if ui.button("Finalizar escucha manual").clicked(){self.send(Command::EndListen);}});
-        ui.label(RichText::new("Si dos franjas coinciden, se utiliza la primera de la lista. Al terminar la franja, se detiene la música.").weak());
-        if self.draft.blocks.is_empty(){ui.label("Añade una franja para empezar (por ejemplo, durante el descanso).");return;}
+    fn music(&mut self,ui:&mut egui::Ui,s:&Snapshot){
+        design::heading(ui,"Programación musical","Selecciona carpetas y establece las franjas de reproducción aleatoria.");
+        ui.horizontal_wrapped(|ui|{
+            if ui.add(design::primary("+ Nueva franja")).clicked(){let mut b=Block::new();if self.music_day<7{b.days=[false;7];b.days[self.music_day]=true;}self.draft.blocks.push(b);self.block=self.draft.blocks.len()-1;self.music_query.clear();}
+            if ui.button("Guardar y aplicar").clicked(){self.save();}
+            if ui.add_enabled(s.manual,egui::Button::new("Terminar escucha manual")).clicked(){self.send(Command::EndListen);}
+        });
+        design::card(ui,|ui|{
+            ui.horizontal_wrapped(|ui|{ui.add(egui::TextEdit::singleline(&mut self.music_query).hint_text("Buscar franja o carpeta...").desired_width(230.0));if ui.button("Limpiar filtros").clicked(){self.music_query.clear();self.music_day=7;}});
+            design::day_filter(ui,&mut self.music_day);
+        });
+        if self.draft.blocks.is_empty(){design::card(ui,|ui|{ui.heading("Añade música a la jornada");ui.label("Crea una franja, elige una carpeta y define los días y horas. Las subcarpetas se incluyen automáticamente.");});return;}
         self.block=self.block.min(self.draft.blocks.len()-1);
         ui.columns(2,|cols|{
-            egui::ScrollArea::vertical().id_salt("blocklist").max_height(380.0).show(&mut cols[0],|ui|{for (i,b) in self.draft.blocks.iter().enumerate(){if ui.selectable_label(self.block==i,format!("{} {}–{}  {}",if b.enabled{"●"}else{"○"},b.start,b.end,b.name)).clicked(){self.block=i;}}});
-            cols[0].horizontal(|ui|{if ui.add_enabled(self.block>0,egui::Button::new("Subir prioridad")).clicked(){self.draft.blocks.swap(self.block,self.block-1);self.block-=1;}if ui.add_enabled(self.block+1<self.draft.blocks.len(),egui::Button::new("Bajar")).clicked(){self.draft.blocks.swap(self.block,self.block+1);self.block+=1;}});
-            let ui=&mut cols[1];let mut listen=None;let mut delete=false;let mut duplicate=false;
-            {let b=&mut self.draft.blocks[self.block];ui.strong("Editar franja");ui.checkbox(&mut b.enabled,"Franja habilitada");ui.label("Nombre");ui.text_edit_singleline(&mut b.name);ui.horizontal(|ui|{ui.label("Desde");ui.add(egui::TextEdit::singleline(&mut b.start).desired_width(75.0));ui.label("Hasta");ui.add(egui::TextEdit::singleline(&mut b.end).desired_width(75.0));});ui.label("Días de reproducción");days(ui,&mut b.days);ui.label("Carpeta musical");ui.label(if b.folder.as_os_str().is_empty(){"Ninguna carpeta".into()}else{b.folder.display().to_string()});if ui.button("Seleccionar carpeta").clicked(){if let Some(p)=rfd::FileDialog::new().pick_folder(){b.folder=p;}}ui.horizontal_wrapped(|ui|{if ui.button("Escuchar ahora").clicked(){listen=Some(b.clone());}if ui.button("Duplicar").clicked(){duplicate=true;}if ui.button("Eliminar").clicked(){delete=true;}});}
-            if let Some(b)=listen{if let Err(e)=b.validate(){self.message=e;}else{self.send(Command::Listen(b));}}
-            if duplicate{let mut b=self.draft.blocks[self.block].clone();b.id=uuid::Uuid::new_v4().to_string();b.name.push_str(" (copia)");self.draft.blocks.push(b);self.block=self.draft.blocks.len()-1;}
-            if delete{self.draft.blocks.remove(self.block);self.block=0;}
+            design::card(&mut cols[0],|ui|{
+                design::section(ui,"FRANJAS MUSICALES");
+                let rows:Vec<usize>=self.draft.blocks.iter().enumerate().filter(|(_,b)|(self.music_day==7||b.days[self.music_day])&&design::matches(&self.music_query,&format!("{} {}",b.name,b.folder.display()))).map(|(i,_)|i).collect();
+                egui::ScrollArea::vertical().id_salt("blocklist_v2").max_height(420.0).show(ui,|ui|{
+                    if rows.is_empty(){ui.label("No hay resultados para estos filtros.");}
+                    for i in rows{let b=&self.draft.blocks[i];let label=format!("{}  {}–{} · {}\n{} · Prioridad {}",if b.enabled{"Activa"}else{"Inactiva"},b.start,b.end,b.name,design::day_summary(&b.days),i+1);if ui.add_sized([ui.available_width(),56.0],egui::Button::new(label).selected(self.block==i)).clicked(){self.block=i;}}
+                });
+                ui.horizontal_wrapped(|ui|{if ui.add_enabled(self.block>0,egui::Button::new("Subir prioridad")).clicked(){self.draft.blocks.swap(self.block,self.block-1);self.block-=1;}if ui.add_enabled(self.block+1<self.draft.blocks.len(),egui::Button::new("Bajar")).clicked(){self.draft.blocks.swap(self.block,self.block+1);self.block+=1;}});
+                ui.label(RichText::new("Cuando coinciden dos franjas, se reproduce la de mayor prioridad (primera en la lista).").small().weak());
+            });
+            design::card(&mut cols[1],|ui|{
+                let mut listen=None;let mut delete=false;let mut duplicate=false;
+                {let b=&mut self.draft.blocks[self.block];
+                    design::section(ui,"DETALLE DE FRANJA");
+                    ui.checkbox(&mut b.enabled,"Habilitar esta franja");ui.label("Nombre");ui.add(egui::TextEdit::singleline(&mut b.name).desired_width(ui.available_width()));
+                    ui.horizontal_wrapped(|ui|{ui.label("Desde");ui.add(egui::TextEdit::singleline(&mut b.start).desired_width(75.0));ui.label("Hasta");ui.add(egui::TextEdit::singleline(&mut b.end).desired_width(75.0));});
+                    ui.label("Días de reproducción");design::day_buttons(ui,&mut b.days);
+                    ui.separator();ui.label("Carpeta musical");
+                    ui.strong(if b.folder.as_os_str().is_empty(){"Ninguna carpeta".into()}else{model::file_name(&b.folder)});
+                    if !b.folder.as_os_str().is_empty(){ui.label(RichText::new(b.folder.display().to_string()).small().weak());}
+                    if ui.button("Seleccionar carpeta").clicked(){if let Some(p)=rfd::FileDialog::new().pick_folder(){b.folder=p;}}
+                    ui.label(RichText::new("MP3, WAV, FLAC y OGG · sin repetir dentro del ciclo").small().weak());
+                    if b.enabled{if let Err(err)=b.validate(){ui.colored_label(design::danger(ui),err);}}
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui|{if ui.add_enabled(s.audio_ready,design::primary("Escuchar ahora")).on_hover_text("Reproduce esta carpeta hasta terminar la escucha manual. Los timbres conservan prioridad.").clicked(){listen=Some(b.clone());}if ui.button("Duplicar").clicked(){duplicate=true;}if ui.button("Eliminar").clicked(){delete=true;}});
+                }
+                if let Some(b)=listen{if let Err(e)=b.validate(){self.message=e;}else if self.send(Command::Listen(b)){self.page=Page::Studio;}}
+                if duplicate{let mut b=self.draft.blocks[self.block].clone();b.id=uuid::Uuid::new_v4().to_string();b.name.push_str(" (copia)");self.draft.blocks.push(b);self.block=self.draft.blocks.len()-1;self.music_query.clear();self.music_day=7;}
+                if delete&&confirm_delete("¿Eliminar esta franja del borrador?"){self.draft.blocks.remove(self.block);self.block=self.block.min(self.draft.blocks.len().saturating_sub(1));}
+            });
         });
     }
-    fn settings(&mut self,ui:&mut egui::Ui){
-        ui.heading("Configuración de la cabina");ui.label("Los cambios de volumen se aplican al guardar.");
-        ui.add(egui::Slider::new(&mut self.draft.music_volume,0.0..=1.0).text("Volumen música"));ui.add(egui::Slider::new(&mut self.draft.cue_volume,0.0..=1.0).text("Volumen timbres y avisos"));
-        ui.checkbox(&mut self.draft.auto_start,"Activar modo automático al abrir el programa");ui.label(RichText::new("No inicia Windows automáticamente. La cabina debe permanecer abierta y el equipo despierto.").weak());
-        ui.horizontal_wrapped(|ui|{if ui.button("Guardar y aplicar").clicked(){self.save();}if ui.button("Reconectar salida de audio").clicked(){self.send(Command::RetryAudio);}});
-        ui.separator();ui.strong("Datos locales");ui.label(self.dir.display().to_string());
-        ui.horizontal_wrapped(|ui|{if ui.button("Exportar programación").clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("programacion-radio.json").save_file(){self.message=match model::write_config(&p,&self.active){Ok(())=>"Copia exportada.".into(),Err(e)=>e};}}
-        if ui.button("Importar programación").clicked(){if let Some(p)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){match model::read_config(&p){Ok(c)=>{self.draft=c;self.event=0;self.block=0;self.message="Copia cargada como borrador. Revisa y guarda para aplicarla.".into();},Err(e)=>self.message=e}}}});
-        ui.label("Los archivos de audio permanecen en sus carpetas originales; el JSON guarda sus rutas.");
+    fn settings(&mut self,ui:&mut egui::Ui,s:&Snapshot){
+        design::heading(ui,"Configuración","Ajusta el sonido, el inicio de la aplicación y las copias de tu programación.");
+        design::card(ui,|ui|{
+            design::section(ui,"AUDIO");self.volume_controls(ui);
+            ui.separator();ui.label(if s.audio_ready{"Dispositivo predeterminado de Windows disponible"}else{"No hay salida de audio disponible"});
+            if ui.button("Reconectar salida de audio").clicked(){self.send(Command::RetryAudio);}
+            ui.label(RichText::new("Si cambias de altavoces en Windows, reconecta el audio. La reconexión puede interrumpir la emisión.").small().weak());
+        });
+        design::card(ui,|ui|{
+            design::section(ui,"ARRANQUE Y AUTOMATIZACIÓN");
+            ui.checkbox(&mut self.draft.auto_start,"Activar modo automático al abrir el programa");
+            ui.label(RichText::new("No inicia Windows automáticamente. Mantén la aplicación abierta, el reloj correcto y el equipo despierto.").weak());
+            if ui.add(design::primary("Guardar y aplicar")).clicked(){self.save();}
+        });
+        design::card(ui,|ui|{
+            design::section(ui,"APARIENCIA");ui.horizontal_wrapped(|ui|{ui.label(if self.light{"Tema claro"}else{"Tema oscuro"});if ui.button("Cambiar tema").clicked(){self.set_theme(ui.ctx());}});
+        });
+        design::card(ui,|ui|{
+            design::section(ui,"DATOS Y COPIAS DE SEGURIDAD");
+            ui.label(RichText::new(self.dir.display().to_string()).small().weak());
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("Exportar programación guardada").clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("programacion-radio.json").save_file(){self.message=match model::write_config(&p,&self.active){Ok(())=>"Copia exportada.".into(),Err(e)=>e};}}
+                if ui.button("Importar programación").clicked(){if self.draft==self.active||confirm_delete("¿Reemplazar los cambios sin guardar por una copia importada?"){if let Some(p)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){match model::read_config(&p){Ok(c)=>{self.draft=c;self.event=0;self.block=0;self.message="Copia cargada como borrador. Revisa y guarda para aplicarla.".into();},Err(e)=>self.message=e}}}}
+            });
+            ui.label(RichText::new("Los archivos de audio permanecen en sus carpetas originales; las copias guardan sus rutas.").small().weak());
+        });
     }
-    fn history(&mut self,ui:&mut egui::Ui,s:&Snapshot){ui.heading("Historial de emisiones");ui.label("Últimos 300 registros. El archivo local conserva el historial completo.");if ui.button("Exportar historial").clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("emisiones.log").save_file(){self.message=match fs::copy(self.dir.join("emisiones.log"),p){Ok(_)=>"Historial exportado.".into(),Err(e)=>e.to_string()};}}for row in &s.history{ui.label(RichText::new(row).monospace().size(13.0));ui.separator();}}
+    fn history(&mut self,ui:&mut egui::Ui,s:&Snapshot){
+        design::heading(ui,"Historial de emisiones","Consulta la actividad de la radio y detecta problemas de reproducción.");
+        ui.horizontal_wrapped(|ui|{
+            ui.add(egui::TextEdit::singleline(&mut self.history_query).hint_text("Buscar fecha, evento o canción...").desired_width(260.0));
+            ui.checkbox(&mut self.history_errors,"Solo incidencias");
+            if ui.button("Exportar historial completo").clicked(){if let Some(p)=rfd::FileDialog::new().set_file_name("emisiones.log").save_file(){self.message=match fs::copy(self.dir.join("emisiones.log"),p){Ok(_)=>"Historial exportado.".into(),Err(e)=>e.to_string()};}}
+        });
+        design::card(ui,|ui|{
+            let rows:Vec<_>=s.history.iter().filter(|row|design::matches(&self.history_query,row)&&(!self.history_errors||is_incident(row))).collect();
+            design::section(ui,&format!("{} REGISTROS VISIBLES · ÚLTIMOS 300",rows.len()));
+            if rows.is_empty(){ui.label("No se encontraron registros con estos filtros.");}
+            for row in rows{let color=if is_incident(row){design::danger(ui)}else{ui.visuals().text_color()};ui.label(RichText::new(row).monospace().size(13.0).color(color));ui.separator();}
+        });
+    }
 }
 impl eframe::App for Radio {
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
+        if ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::F8)){self.stop();}
+        if ctx.input_mut(|i|i.consume_key(egui::Modifiers::CTRL,egui::Key::S)){self.save();}
         let snapshot=self.shared.lock().map(|s|s.clone()).unwrap_or_default();
-        self.header(ctx,&snapshot);self.sidebar(ctx,&snapshot);
-        egui::TopBottomPanel::bottom("message").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{ui.label(if self.message.is_empty(){"Listo. Configura la salida de sonido de Windows antes de emitir."}else{&self.message});if !self.message.is_empty()&&ui.small_button("Cerrar mensaje").clicked(){self.message.clear();}});});
-        egui::CentralPanel::default().show(ctx,|ui|{egui::ScrollArea::vertical().id_salt("main_scroll").show(ui,|ui|{ui.add_space(8.0);match self.page{Page::Studio=>self.studio(ui,&snapshot),Page::Events=>self.events(ui),Page::Music=>self.music(ui),Page::History=>self.history(ui,&snapshot),Page::Settings=>self.settings(ui)};});});
+        self.header(ctx,&snapshot);
+        egui::TopBottomPanel::bottom("message").frame(design::panel_frame(ctx)).show(ctx,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                if self.draft!=self.active{
+                    ui.strong("Cambios sin guardar");
+                    if ui.add(design::primary("Guardar y aplicar")).clicked(){self.save();}
+                    if ui.button("Descartar").clicked()&&confirm_delete("¿Descartar los cambios sin guardar?"){self.discard();}
+                    ui.separator();
+                }else{ui.label(RichText::new("Programación guardada").small().color(design::good(ui)));}
+                if !self.message.is_empty(){ui.label(&self.message);if ui.small_button("Cerrar").clicked(){self.message.clear();}}
+            });
+        });
+        self.sidebar(ctx,&snapshot);
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(18))).show(ctx,|ui|{
+            egui::ScrollArea::vertical().id_salt(("main_scroll",self.page)).show(ui,|ui|{
+                match self.page{Page::Studio=>self.studio(ui,&snapshot),Page::Events=>self.events(ui,&snapshot),Page::Music=>self.music(ui,&snapshot),Page::History=>self.history(ui,&snapshot),Page::Settings=>self.settings(ui,&snapshot)};
+                ui.add_space(10.0);
+            });
+        });
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 }
-fn days(ui:&mut egui::Ui,days:&mut [bool;7]){ui.horizontal_wrapped(|ui|{for (i,d) in days.iter_mut().enumerate(){ui.checkbox(d,DAYS[i]);}});}
+fn confirm_delete(message:&str)->bool{
+    rfd::MessageDialog::new().set_title("Radio Escolar").set_description(message).set_buttons(rfd::MessageButtons::YesNo).set_level(rfd::MessageLevel::Warning).show()==rfd::MessageDialogResult::Yes
+}
+fn is_incident(row:&str)->bool{["No emitido","Archivo omitido","Audio no disponible","No se pudo","Carpeta sin archivos","se omiten eventos vencidos"].iter().any(|s|row.contains(s))}
 fn choose_audio()->Option<PathBuf>{rfd::FileDialog::new().add_filter("Audio",&FORMATS).pick_file()}

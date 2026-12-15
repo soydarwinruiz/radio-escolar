@@ -1,4 +1,4 @@
-# Radio Escolar · 0.1.0
+# Radio Escolar · 0.2.0
 
 Prototipo de escritorio para Windows escrito en Rust. Automatiza timbres escolares, anuncios, cuñas y música local sin Internet.
 
@@ -14,4 +14,15 @@ Los timbres tienen prioridad sobre los anuncios, cuñas y música. La música se
 ## Compilar
 Instala Rust estable y Visual Studio Build Tools con desarrollo de escritorio C++ y Windows SDK. Ejecuta `cargo test --all-targets` y `cargo build --release`, o usa compilar-windows.ps1. En GitHub Actions se generará un ZIP portable para Windows x64 si las pruebas y la compilación pasan.
 
-La primera versión es experimental; comprueba en el PC real el sonido, horarios, interrupciones, persistencia y parada antes de conectarla a la megafonía. No incluye actualizador interno ni instalador firmado.
+Esta versión es preliminar; comprueba en el PC real el sonido, horarios, interrupciones, persistencia y parada antes de conectarla a la megafonía. No incluye actualizador interno ni instalador firmado.
+
+## Novedades de 0.2.0
+- Cabina renovada con estado de emisión, reloj, cuenta regresiva del próximo evento programado y vista previa de siete días.
+- Reproductor con posición real, duración cuando el decodificador la proporciona, siguiente canción y canciones restantes del ciclo.
+- Mezclador en directo con niveles independientes y guardado de volumen sin aplicar cambios pendientes de horarios.
+- Temas oscuro y claro con preferencia persistente; navegación lateral y avisos de estado.
+- Búsqueda y filtros por día y tipo de evento; franjas musicales filtrables; accesos de lunes a viernes y todos los días.
+- Confirmación de eliminación y descarte; controles de emisión deshabilitados si no hay salida de audio.
+- Historial con búsqueda y filtro de incidencias; exportación de todos los registros.
+- Ctrl+S guarda programación; F8 detiene audio y automatización mientras la ventana tiene el foco.
+- Antes de activar, guarda o descarta el borrador y verifica el dispositivo de audio. La escucha manual reemplaza temporalmente la franja musical, sin impedir los timbres.

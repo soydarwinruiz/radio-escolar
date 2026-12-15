@@ -1,15 +1,15 @@
 use crate::model::{file_name,is_audio,Block,Config,Event};
 use chrono::{Local, NaiveDateTime};
 use rand::seq::SliceRandom;
-use rodio::{Decoder,OutputStream,OutputStreamHandle,Sink};
+use rodio::{Decoder,OutputStream,OutputStreamHandle,Sink,Source};
 use std::{collections::{HashSet,VecDeque},fs::{self,File,OpenOptions},io::{BufReader,Cursor,Write},path::{Path,PathBuf},sync::{mpsc::{self,Receiver,Sender},Arc,Mutex},thread,time::{Duration,Instant}};
 use walkdir::WalkDir;
 
 #[derive(Clone,Default)]
 pub struct Snapshot {
-    pub armed:bool,pub audio_ready:bool,pub audio_error:String,pub music:String,pub block:String,pub cue:String,pub paused:bool,pub queued:usize,pub history:VecDeque<String>,
+    pub armed:bool,pub audio_ready:bool,pub audio_error:String,pub music:String,pub block:String,pub cue:String,pub paused:bool,pub queued:usize,pub manual:bool,pub scanning:bool,pub remaining:usize,pub next_song:String,pub music_pos:u64,pub music_duration:Option<u64>,pub history:VecDeque<String>,
 }
-pub enum Command { Apply(Config), Arm(bool), Stop, Test(Event), Listen(Block), EndListen, Pause(bool), Next, RetryAudio }
+pub enum Command { Apply(Config), Volumes(f32,f32), Arm(bool), Stop, Test(Event), Listen(Block), EndListen, Pause(bool), Next, RetryAudio }
 
 pub fn spawn(config:Config,dir:PathBuf)->(Sender<Command>,Arc<Mutex<Snapshot>>) {
     let (tx,rx)=mpsc::channel(); let shared=Arc::new(Mutex::new(Snapshot::default())); let state=shared.clone();
@@ -18,10 +18,12 @@ pub fn spawn(config:Config,dir:PathBuf)->(Sender<Command>,Arc<Mutex<Snapshot>>) 
 struct Audio { _stream:OutputStream,handle:OutputStreamHandle }
 impl Audio {
     fn open()->Result<Self,String> { let (stream,handle)=OutputStream::try_default().map_err(|e|e.to_string())?;Ok(Self{_stream:stream,handle}) }
-    fn file(&self,path:&Path,volume:f32)->Result<Sink,String> {
+    fn file(&self,path:&Path,volume:f32)->Result<Sink,String> { self.file_with_duration(path,volume).map(|(sink,_)|sink) }
+    fn file_with_duration(&self,path:&Path,volume:f32)->Result<(Sink,Option<u64>),String> {
         let f=File::open(path).map_err(|e|e.to_string())?;
         let source=Decoder::new(BufReader::new(f)).map_err(|e|e.to_string())?;
-        let sink=Sink::try_new(&self.handle).map_err(|e|e.to_string())?;sink.set_volume(volume);sink.append(source);Ok(sink)
+        let duration=source.total_duration().map(|d|d.as_secs());
+        let sink=Sink::try_new(&self.handle).map_err(|e|e.to_string())?;sink.set_volume(volume);sink.append(source);Ok((sink,duration))
     }
     fn event(&self,e:&Event,volume:f32)->Result<Sink,String> {
         if !e.file.as_os_str().is_empty(){ return self.file(&e.file,volume); }
@@ -34,7 +36,7 @@ struct Worker {
     config:Config,dir:PathBuf,shared:Arc<Mutex<Snapshot>>,armed:bool,paused:bool,
     audio:Option<Audio>, audio_error:String, next_audio:Instant,
     last:NaiveDateTime, fired:HashSet<String>, history:VecDeque<String>,
-    queue:Vec<Event>,cue:Option<(Sink,Event)>,music:Option<(Sink,PathBuf)>,manual:Option<Block>,
+    queue:Vec<Event>,cue:Option<(Sink,Event)>,music:Option<(Sink,PathBuf)>,music_duration:Option<u64>,manual:Option<Block>,
     folder:Option<PathBuf>,block_label:String,bag:Vec<PathBuf>,last_song:Option<PathBuf>,
     scan_tx:Sender<(u64,Vec<PathBuf>)>,scan_rx:Receiver<(u64,Vec<PathBuf>)>,scan_generation:u64,scanning:bool,next_scan:Instant,
 }
@@ -44,7 +46,7 @@ impl Worker {
         let history=fs::read_to_string(dir.join("emisiones.log")).unwrap_or_default().lines().rev().take(300).map(str::to_owned).collect();
         let fired=fs::read_to_string(dir.join("eventos-ejecutados.log")).unwrap_or_default().lines().map(str::to_owned).collect();
         let armed=config.auto_start;let (scan_tx,scan_rx)=mpsc::channel();
-        Self{config,dir,shared,armed,paused:false,audio:None,audio_error:String::new(),next_audio:Instant::now(),last:Local::now().naive_local(),fired,history,queue:vec![],cue:None,music:None,manual:None,folder:None,block_label:String::new(),bag:vec![],last_song:None,scan_tx,scan_rx,scan_generation:0,scanning:false,next_scan:Instant::now()}
+        Self{config,dir,shared,armed,paused:false,audio:None,audio_error:String::new(),next_audio:Instant::now(),last:Local::now().naive_local(),fired,history,queue:vec![],cue:None,music:None,music_duration:None,manual:None,folder:None,block_label:String::new(),bag:vec![],last_song:None,scan_tx,scan_rx,scan_generation:0,scanning:false,next_scan:Instant::now()}
     }
     fn log(&mut self,msg:impl AsRef<str>) {
         let line=format!("{}  |  {}",Local::now().format("%Y-%m-%d %H:%M:%S"),msg.as_ref());
@@ -65,15 +67,16 @@ impl Worker {
         }
         self.stop_all();
     }
-    fn stop_music(&mut self){if let Some((s,_))=self.music.take(){s.stop();}}
+    fn stop_music(&mut self){if let Some((s,_))=self.music.take(){s.stop();}self.music_duration=None;}
     fn stop_all(&mut self){self.stop_music();if let Some((s,_))=self.cue.take(){s.stop();}self.queue.clear();self.manual=None;self.paused=false;self.armed=false;}
     fn command(&mut self,c:Command){match c {
         Command::Apply(config)=>{self.config=config;self.log("Programación actualizada");},
+        Command::Volumes(music,cue)=>{self.config.music_volume=music.clamp(0.0,1.0);self.config.cue_volume=cue.clamp(0.0,1.0);},
         Command::Arm(on)=>{self.armed=on;self.last=Local::now().naive_local();if !on{self.stop_all();}self.log(if on{"Automatización activada"}else{"Automatización desactivada"});},
         Command::Stop=>{self.stop_all();self.log("Emisión detenida por el operador");},
         Command::Test(e)=>{self.log(format!("Disparo manual: {}",e.title()));self.enqueue(e);},
         Command::Listen(b)=>{self.manual=Some(b);self.paused=false;self.stop_music();},
-        Command::EndListen=>{self.manual=None;self.stop_music();},
+        Command::EndListen=>{if self.manual.take().is_some(){self.stop_music();}},
         Command::Pause(p)=>{self.paused=p;},Command::Next=>self.stop_music(),
         Command::RetryAudio=>{self.stop_music();if let Some((s,_))=self.cue.take(){s.stop();}self.audio=None;self.next_audio=Instant::now();self.audio_error.clear();},
     }}
@@ -115,19 +118,19 @@ impl Worker {
             if files.is_empty(){self.log("Carpeta sin archivos de audio compatibles");self.next_scan=Instant::now()+Duration::from_secs(20);}else{self.next_scan=Instant::now();}
             self.bag=files;
         }
-        if self.music.as_ref().is_some_and(|(s,_)|s.empty()){self.music.take();}
+        if self.music.as_ref().is_some_and(|(s,_)|s.empty()){self.music.take();self.music_duration=None;}
         let blocked=self.cue.is_some()||!self.queue.is_empty()||self.paused;
         if let Some((sink,_))=&self.music {sink.set_volume(self.config.music_volume);if blocked{sink.pause();}else{sink.play();}}
         if let Some((sink,_))=&self.cue{sink.set_volume(self.config.cue_volume);}
         if self.folder.is_some() && self.music.is_none() && !blocked && self.audio.is_some(){
             if let Some(p)=self.bag.pop(){
-                let result=self.audio.as_ref().unwrap().file(&p,self.config.music_volume);
-                match result {Ok(s)=>{self.log(format!("Música: {}",file_name(&p)));self.last_song=Some(p.clone());self.music=Some((s,p));},Err(e)=>{self.log(format!("Archivo omitido: {} ({e})",file_name(&p)));if self.bag.is_empty(){self.next_scan=Instant::now()+Duration::from_secs(15);}}}
+                let result=self.audio.as_ref().unwrap().file_with_duration(&p,self.config.music_volume);
+                match result {Ok((s,duration))=>{self.music_duration=duration;self.log(format!("Música: {}",file_name(&p)));self.last_song=Some(p.clone());self.music=Some((s,p));},Err(e)=>{self.log(format!("Archivo omitido: {} ({e})",file_name(&p)));if self.bag.is_empty(){self.next_scan=Instant::now()+Duration::from_secs(15);}}}
             }else if !self.scanning && Instant::now()>=self.next_scan{
                 let folder=self.folder.clone().unwrap();let tx=self.scan_tx.clone();let generation=self.scan_generation;self.scanning=true;
                 thread::spawn(move||{let mut files:Vec<_>=WalkDir::new(folder).follow_links(false).into_iter().filter_map(Result::ok).filter(|e|e.file_type().is_file()&&is_audio(e.path())).map(|e|e.into_path()).collect();files.sort();files.dedup();let _=tx.send((generation,files));});
             }
         }
     }
-    fn publish(&self){if let Ok(mut s)=self.shared.lock(){*s=Snapshot{armed:self.armed,audio_ready:self.audio.is_some(),audio_error:self.audio_error.clone(),music:self.music.as_ref().map(|(_,p)|file_name(p)).unwrap_or_default(),block:self.block_label.clone(),cue:self.cue.as_ref().map(|(_,e)|e.title().to_owned()).unwrap_or_default(),paused:self.paused,queued:self.queue.len(),history:self.history.clone()};}}
+    fn publish(&self){if let Ok(mut s)=self.shared.lock(){*s=Snapshot{armed:self.armed,audio_ready:self.audio.is_some(),audio_error:self.audio_error.clone(),music:self.music.as_ref().map(|(_,p)|file_name(p)).unwrap_or_default(),block:self.block_label.clone(),cue:self.cue.as_ref().map(|(_,e)|e.title().to_owned()).unwrap_or_default(),paused:self.paused,queued:self.queue.len(),manual:self.manual.is_some(),scanning:self.scanning,remaining:self.bag.len(),next_song:self.bag.last().map(|p|file_name(p)).unwrap_or_default(),music_pos:self.music.as_ref().map(|(s,_)|s.get_pos().as_secs()).unwrap_or(0),music_duration:self.music_duration,history:self.history.clone()};}}
 }
